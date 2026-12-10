@@ -53,6 +53,27 @@ def is_instagram_collection_url(url: str) -> bool:
     return url_type in (InstagramURLType.PROFILE, InstagramURLType.REELS)
 
 
+def normalize_media_url(url: str) -> str:
+    """
+    Normalizes known platform URL variants into their canonical downloadable form.
+    For example, YouTube /show/VLPL... or /show/PL... browse endpoints are converted
+    to https://www.youtube.com/playlist?list=PL... so yt-dlp can list all episodes.
+    """
+    if not url or not isinstance(url, str):
+        return ""
+    trimmed = url.strip()
+    
+    # YouTube /show/ URLs: convert browseId / show playlist to standard playlist URL
+    # Matches patterns like /show/VLPL..., /show/PL..., /show/VL...
+    if "youtube.com" in trimmed.lower() or "youtu.be" in trimmed.lower():
+        m = re.search(r"/show/(?:VL)?([A-Za-z0-9_-]+)", trimmed)
+        if m:
+            playlist_id = m.group(1)
+            return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+    return trimmed
+
+
 def is_valid_url(url: str) -> bool:
     """Returns True if input string is a valid HTTP/HTTPS URL."""
     if not url or not isinstance(url, str):
@@ -63,6 +84,7 @@ def is_valid_url(url: str) -> bool:
         return parsed.scheme in ("http", "https") and bool(parsed.netloc)
     except Exception:
         return False
+
 
 
 def detect_platform(url: str) -> str:

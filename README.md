@@ -8,9 +8,36 @@ Powered by `yt-dlp`, `FFmpeg`, and `Streamlit`.
 
 ---
 
+## 🚀 Quick Start (3 steps)
+
+1. **Paste** a video, song, playlist, or image link into the box.
+2. Click **⬇️ Download** — or **Preview & choose options** if you want a specific quality or format.
+3. When it finishes, click **💾 Save to my device**.
+
+That's it. Every technical setting is optional and tucked away under **Advanced options**.
+
+The app has five simple pages:
+
+| Page | What it does |
+| --- | --- |
+| **⬇️ Download** | Paste one link, or switch to **Many links** for batches. |
+| **📥 My Downloads** | Watch progress, retry, stop, or save finished files. |
+| **📚 Library** | Browse download history and saved links. |
+| **⚙️ Settings** | Change the save folder, defaults, cookies, or optional cloud sync. |
+| **❓ Help** | Plain-language answers to common questions. |
+
+### Tips for faster downloads
+
+- For long dramas or playlists, choose **720p** or **480p**. A 4K episode can be ~700 MB; 720p is often 4–5× smaller.
+- On a slow connection, set **Settings → How many files to download at the same time** to **1 or 2**. More parallel downloads split your bandwidth, so each file finishes later.
+- Use **My Downloads → Stop all** before changing quality, then delete the leftover `.part` files from the playlist folder.
+
+---
+
 ## ✨ Key Features
 
 - 🎬 **Multi-Resolution Video Downloads**: Support for 4K (2160p), 1440p, 1080p, 720p, 480p, 360p, and raw yt-dlp format strings.
+- 🔊 **Playable Everywhere**: Video downloads use MP4 with AAC audio (not Opus-in-MP4), so sound works in Windows Media Player, Movies & TV, phones, and browsers. 1080p is the default for a good balance of quality and speed.
 - 🎵 **High-Fidelity Audio Extraction**: Convert videos into MP3, M4A, WAV, or Opus at 320, 256, 192, or 128 kbps.
 - 🖼️ **Direct Image & Thumbnail Extraction**: Download high-resolution images or embed thumbnails directly into media files.
 - 💬 **Subtitle & Caption Engine**: Download manual or auto-generated SRT/VTT subtitles, or embed them into MP4 files.

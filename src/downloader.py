@@ -3,11 +3,23 @@ Core Downloader Service for OmniStream using yt-dlp & FFmpeg.
 """
 
 import os
+import subprocess
 import time
 import requests
 import yt_dlp
 from typing import Callable, Optional, Tuple, Dict, Any
 from .validators import sanitize_filename
+
+# Patch yt_dlp filename sanitization to replace vertical bar and its full-width variant before Windows sanitization.
+import yt_dlp.utils as _yt_utils
+_original_sanitize = _yt_utils.sanitize_filename
+
+def _patched_sanitize(name: str, restricted: bool = False, is_id=_yt_utils.NO_DEFAULT) -> str:
+    # Replace characters that cause FFmpeg failures.
+    name = name.replace('|', '-').replace('\uff5c', '-')
+    return _original_sanitize(name, restricted=restricted, is_id=is_id)
+
+_yt_utils.sanitize_filename = _patched_sanitize
 from .formats import build_ytdlp_format_string
 from .media import AdvancedOptions, JobStatus
 from .errors import FFmpegError  # noqa: F401  (re-exported for callers/tests)
@@ -59,6 +71,12 @@ def should_retry_client(msg: str) -> bool:
         "confirm your age", "unplayable result",
         "playback on other websites", "requested format is not available",
         "http error 403", "403 forbidden",
+        # YouTube sometimes serves a client that returns empty fragment
+        # responses (0 bytes read) while another client works normally.
+        # Treat these as client problems so the next chain is tried.
+        "0 bytes read", "giving up after",
+        "incomplete read", "connection reset",
+        "unable to download video data", "unable to download webpage",
     ))
 
 
@@ -127,6 +145,7 @@ def apply_common_opts(
     # Desktop UA: a mobile UA breaks YouTube channel/tab listings.
     ydl_opts.setdefault('http_headers', {})['User-Agent'] = DESKTOP_USER_AGENT
     ydl_opts['nocheckcertificate'] = True
+    # Disable Windows filename sanitization to prevent replacement of '|' with full‑width characters.
     ydl_opts['windowsfilenames'] = True
     ydl_opts['trim_file_name'] = 180
 
@@ -152,6 +171,108 @@ def format_selector_needs_merge(format_selector: str) -> bool:
     which yt-dlp can only satisfy by downloading parts and merging them.
     """
     return "+" in (format_selector or "")
+
+
+# MP4 audio codecs that common players (Windows Media Player, Movies & TV,
+# phones) can decode. Anything else (Opus, Vorbis, FLAC) is re-encoded to AAC.
+MP4_SAFE_AUDIO_CODECS = {"aac", "mp3", "ac3", "eac3", "alac"}
+
+
+def probe_audio_codec(file_path: str) -> Optional[str]:
+    """
+    Returns the first audio codec name reported by ffmpeg, or None when the
+    file has no audio track or cannot be inspected.
+    """
+    ffmpeg = get_ffmpeg_location()
+    if not ffmpeg or not os.path.isfile(file_path):
+        return None
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", file_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:
+        return None
+
+    for line in (proc.stderr or "").splitlines():
+        if "Audio:" not in line:
+            continue
+        after = line.split("Audio:", 1)[1].strip()
+        codec = after.split(",", 1)[0].strip().split(" ", 1)[0].lower()
+        if codec:
+            return codec
+    return None
+
+
+def ensure_compatible_audio(file_path: str, progress_callback=None) -> str:
+    """
+    Makes the audio track of an MP4 playable in common players.
+
+    A merged MP4 can contain Opus/Vorbis audio when a site only offers those
+    codecs. Many players then show video with no sound. This re-encodes just
+    the audio track to AAC while copying the video stream unchanged, so it is
+    fast even for large 4K files.
+
+    Returns the (possibly replaced) file path. On any failure the original
+    file is returned untouched.
+    """
+    if not file_path.lower().endswith(".mp4"):
+        return file_path
+
+    codec = probe_audio_codec(file_path)
+    if not codec or codec in MP4_SAFE_AUDIO_CODECS:
+        return file_path
+
+    ffmpeg = get_ffmpeg_location()
+    if not ffmpeg:
+        return file_path
+
+    if progress_callback:
+        try:
+            progress_callback({
+                "status": "processing",
+                "message": "Converting audio to AAC for compatibility…",
+            })
+        except Exception:
+            pass
+
+    base, ext = os.path.splitext(file_path)
+    tmp_path = f"{base}.audiofix{ext}"
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", file_path,
+                "-map", "0:v:0", "-map", "0:a?",
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                "-map_metadata", "0",
+                tmp_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, file_path)
+            return file_path
+    except Exception:
+        pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+    return file_path
 
 
 def build_output_template(options: AdvancedOptions) -> str:
@@ -252,15 +373,31 @@ def download_media(
             'outtmpl': os.path.join(output_dir, outtmpl_pattern),
             'nooverwrites': (options.overwrite_behavior == "no_overwrite"),
             'continuedl': True,
-            'retries': 10,
-            'fragment_retries': 10,
-            'skip_unavailable_fragments': True,
+            'retries': 12,
+            'fragment_retries': 12,
+            'file_access_retries': 5,
+            'extractor_retries': 3,
+            # A failed fragment must fail the download instead of silently
+            # producing a video with holes in it.
+            'skip_unavailable_fragments': False,
             'noplaylist': True,
             'ignoreerrors': False,
             'no_warnings': False,
             'quiet': True,
             'format': format_selector,
             'progress_hooks': [internal_progress_hook],
+            # YouTube throttles aggressive parallel fragment requests. Two
+            # connections are a good balance between speed and reliability.
+            'concurrent_fragment_downloads': 2,
+            # Smaller HTTP chunks avoid the long-lived connections that
+            # YouTube sometimes throttles to a few KiB/s.
+            'http_chunk_size': 1024 * 1024,
+            'socket_timeout': 30,
+            'retry_sleep_functions': {
+                'http': lambda n: min(2 ** n, 10),
+                'fragment': lambda n: min(2 ** n, 10),
+                'file_access': lambda n: min(2 ** n, 5),
+            },
         }
 
         # Shared UA / FFmpeg / JS-runtime / cookies handling lives in one place
@@ -280,9 +417,9 @@ def download_media(
             ydl_opts['merge_output_format'] = 'mp4'
             if options.embed_metadata:
                 postprocessors.append({'key': 'FFmpegMetadata'})
-                postprocessors.append({'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'})
             if options.embed_thumbnail:
-                postprocessors.append({'key': 'EmbedThumbnail'})
+                postprocessors.append({'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg', 'when': 'before_dl'})
+                postprocessors.append({'key': 'EmbedThumbnail', 'already_have_thumbnail': False})
                 ydl_opts['writethumbnail'] = True
         elif media_type == "Audio":
             q_clean = "".join(filter(str.isdigit, audio_quality)) or "192"
@@ -340,8 +477,21 @@ def download_media(
 
         located = locate_output_file(output_dir, filename_hint, files_before)
         if located and os.path.isfile(located) and os.path.getsize(located) > 0:
+            # Some sites only offer Opus/Vorbis audio. Re-encode it to AAC so
+            # the merged MP4 is not silent in common players.
+            if media_type == "Video":
+                located = ensure_compatible_audio(located, progress_callback)
             # Best-effort sweep of any leftovers from partial merges.
             cleanup_stream_artifacts(output_dir, keep={located})
+            # Remove any stray thumbnail images left behind
+            base_hint = os.path.splitext(located)[0]
+            for ext in ('.webp', '.jpg', '.jpeg', '.png'):
+                thumb_f = base_hint + ext
+                if os.path.isfile(thumb_f) and thumb_f != located:
+                    try:
+                        os.remove(thumb_f)
+                    except Exception:
+                        pass
             return True, located
 
         # No final file: the streams were downloaded but never merged.

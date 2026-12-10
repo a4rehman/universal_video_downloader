@@ -343,11 +343,18 @@ class InstagramReelsScraper:
         import yt_dlp
         from src.cookies import apply_cookie_opts
 
+        class _QuietLogger:
+            def debug(self, msg: str) -> None: pass
+            def info(self, msg: str) -> None: pass
+            def warning(self, msg: str) -> None: pass
+            def error(self, msg: str) -> None: pass
+
         ydl_opts = {
             'extract_flat': 'in_playlist',
             'skip_download': True,
             'quiet': True,
             'no_warnings': True,
+            'logger': _QuietLogger(),
             'ignoreerrors': True,
             'playlistend': max_reels,
             'socket_timeout': 30,
