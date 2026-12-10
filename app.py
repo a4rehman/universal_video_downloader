@@ -9,6 +9,7 @@ The interface is built around one easy flow:
 Advanced settings are available but hidden until you open them.
 """
 
+import mimetypes
 import os
 import time
 
@@ -19,7 +20,7 @@ from src.validators import is_valid_url, detect_platform, is_instagram_collectio
 from src.filesystem import format_bytes, get_default_download_directory, ensure_directory_exists
 from src.formats import parse_raw_formats, AUDIO_CODECS, AUDIO_QUALITIES
 from src.media import AdvancedOptions, JobStatus
-from src.extractor import extract_media_info
+from src.extractor import extract_media_info, looks_like_collection
 from src.downloader import download_media
 from src.queue import QueueManager
 from src.history import search_history, clear_history, delete_history_item, add_history_record
@@ -62,8 +63,15 @@ if "queue_mgr" not in st.session_state:
         cookies_file=st.session_state.settings.get("cookies_file"),
     )
 
-# Checked once per run; shown in the sidebar "System check" panel.
-sys_status = get_system_status()
+# Shown in the sidebar "System check" panel. Cached because Streamlit re-runs
+# this whole script on every click: probing the network (up to 9 s when a site
+# is blocked) and the cloud database on each click made the app feel frozen.
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_system_status():
+    return get_system_status()
+
+
+sys_status = _cached_system_status()
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +143,11 @@ def _duration(seconds) -> str:
     return f"{secs}s"
 
 
-def _mime_for(media_type: str) -> str:
+def _mime_for(media_type: str, path: str = "") -> str:
+    # Use the real file extension: an M4A, WAV or Opus file is not "audio/mpeg".
+    guessed = mimetypes.guess_type(path)[0] if path else None
+    if guessed:
+        return guessed
     if media_type == "Audio":
         return "audio/mpeg"
     if media_type == "Image":
@@ -175,7 +187,15 @@ def _render_last_download():
             "The file is saved on the computer running OmniStream. "
             "Click the button to save a copy to this device."
         )
-        st.button("⬇️ Download something else", on_click=_reset_download, width="stretch")
+        st.button(
+            "⬇️ Download something else",
+            on_click=_reset_download,
+            width="stretch",
+            # Two result cards can be on screen in the same run (the previous
+            # download plus the new one). Without a unique key Streamlit raised
+            # a duplicate-element error on the second download of a session.
+            key=f"reset_last_{last.get('ts')}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +278,7 @@ def _start_download(meta, media_type, quality_key, audio_codec, audio_quality, t
             "path": result,
             "title": meta.title,
             "size": size,
-            "mime": _mime_for(media_type),
+            "mime": _mime_for(media_type, result),
             "ts": time.time(),
         }
         _render_last_download()
@@ -724,31 +744,59 @@ def _batch_tab():
         queued = 0
         skipped = 0
 
+        quality_key = QUALITY_MAP[quality_choice] if media_type == "Video" else "Best Available"
+        skipped_links = []
+
         for link in valid:
-            if is_instagram_collection_url(link):
-                skipped += 1
-                continue
+            platform = detect_platform(link)
             try:
+                if looks_like_collection(link, platform):
+                    # Channels, playlists and Instagram profiles are expanded
+                    # into one job per video. Sending them straight to the
+                    # downloader made one job silently download a whole
+                    # channel (and fail on the first unavailable video).
+                    with st.spinner(f"Looking up {link[:60]}…"):
+                        meta = extract_media_info(
+                            link,
+                            cookies_browser=st.session_state.settings.get("cookies_browser"),
+                            cookies_file=st.session_state.settings.get("cookies_file"),
+                        )
+                    jobs = st.session_state.queue_mgr.enqueue_metadata(
+                        meta=meta,
+                        media_type=media_type,
+                        quality_key=quality_key,
+                        output_dir=target_dir,
+                    )
+                    if jobs:
+                        queued += len(jobs)
+                    else:
+                        skipped += 1
+                        skipped_links.append(link)
+                    continue
+
                 st.session_state.queue_mgr.add_job(
                     url=link,
                     title=f"Download {link[:40]}…",
                     media_type=media_type,
-                    quality_key=QUALITY_MAP[quality_choice] if media_type == "Video" else "Best Available",
+                    quality_key=quality_key,
                     output_dir=target_dir,
-                    platform=detect_platform(link),
+                    platform=platform,
                 )
                 queued += 1
             except Exception:
                 skipped += 1
+                skipped_links.append(link)
 
         if queued:
-            st.success(f"✅ {queued} link(s) added. They will download one by one.")
+            st.success(f"✅ {queued} item(s) added. They will download in the background.")
             st.button("Go to My Downloads", on_click=_go, args=("queue",), key="go_batch")
         if skipped:
             st.warning(
-                f"{skipped} link(s) were skipped. "
-                "Instagram profile/reels links must be opened in the 'One link' tab first."
+                f"{skipped} link(s) were skipped because nothing downloadable was found. "
+                "Try opening them in the 'One link' tab to see the exact error."
             )
+            with st.expander("Skipped links"):
+                st.code("\n".join(skipped_links))
 
 
 # ---------------------------------------------------------------------------
@@ -846,9 +894,10 @@ def page_queue():
 
             action_cols = st.columns(3)
             with action_cols[0]:
-                if job.status == JobStatus.FAILED:
+                if job.status in (JobStatus.FAILED, JobStatus.CANCELLED):
                     if st.button("🔄 Try again", key=f"retry_{job.job_id}", width="stretch"):
-                        queue_mgr.retry_job(job.job_id)
+                        if not queue_mgr.retry_job(job.job_id):
+                            st.toast("Still stopping. Try again in a few seconds.", icon="⏳")
                         st.rerun()
             with action_cols[1]:
                 if job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
@@ -926,7 +975,7 @@ def page_library():
                             f"({record.get('resolution')})  ·  {record.get('size')}"
                         )
                         st.caption(f"{record.get('date')}  ·  {record.get('file_path')}")
-                        st.caption(f"🔗 {record.get('url')[:70]}")
+                        st.caption(f"🔗 {(record.get('url') or '')[:70]}")
                     with save_col:
                         file_path = record.get("file_path")
                         if file_path and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
@@ -984,11 +1033,18 @@ def page_library():
                                     "Instagram profile links should be opened in the Download page."
                                 )
                             else:
-                                st.session_state.queue_mgr.add_job(
-                                    url=fav_url,
-                                    title=favorite.get("title") or "Saved link",
-                                )
-                                st.toast("Added to My Downloads", icon="🚀")
+                                try:
+                                    st.session_state.queue_mgr.add_job(
+                                        url=fav_url,
+                                        title=favorite.get("title") or "Saved link",
+                                        quality_key=st.session_state.settings.get("default_quality", "1080p"),
+                                        # Use the folder chosen in Settings, not the built-in default.
+                                        output_dir=ensure_directory_exists(_default_dir()),
+                                        platform=favorite.get("platform") or detect_platform(fav_url),
+                                    )
+                                    st.toast("Added to My Downloads", icon="🚀")
+                                except Exception as exc:
+                                    st.error(f"❌ Could not add this link: {exc}")
                     with remove_col:
                         if st.button("🗑️", key=f"del_fav_{favorite.get('id')}", help="Remove"):
                             remove_favorite(favorite.get("id"))
@@ -1042,7 +1098,7 @@ def page_settings():
                 "your bandwidth, so each file finishes later."
             ),
         )
-        st.caption("Restart OmniStream after changing this if downloads are already running.")
+        st.caption("Takes effect right away for downloads that have not started yet.")
 
         st.markdown("#### Extra options")
         embed_thumbnail = st.checkbox(

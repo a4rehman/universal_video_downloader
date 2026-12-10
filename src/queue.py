@@ -15,6 +15,12 @@ from .errors import map_exception_to_user_message
 from .filesystem import format_bytes, get_default_download_directory
 from .validators import sanitize_filename
 
+# Upper bound on worker threads. The number of downloads that actually run at
+# the same time is `max_concurrency`, which can be changed while the app runs.
+MAX_WORKER_THREADS = 8
+
+ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING)
+
 
 class QueueManager:
     """
@@ -22,18 +28,34 @@ class QueueManager:
     """
     def __init__(self, max_concurrency: int = 2, cookies_browser: Optional[str] = None,
                  cookies_file: Optional[str] = None):
-        self.max_concurrency = max_concurrency
+        self.max_concurrency = self._clamp_concurrency(max_concurrency)
         self.cookies_browser = cookies_browser
         self.cookies_file = cookies_file
         self.jobs: Dict[str, DownloadJob] = {}
-        self.lock = threading.Lock()
+        # Re-entrant: cancel_job() is called from remove_job() while the lock is
+        # already held. A plain Lock deadlocked there and froze every download.
+        self.lock = threading.RLock()
         self.cancel_events: Dict[str, threading.Event] = {}
-        self.executor = ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="omnistream_worker")
+        # The executor size is fixed, so the real concurrency limit is enforced
+        # with this condition. That lets the Settings slider take effect live.
+        self._slot_cond = threading.Condition()
+        self._active_count = 0
+        self._running_ids: set = set()
+        self.executor = ThreadPoolExecutor(max_workers=MAX_WORKER_THREADS, thread_name_prefix="omnistream_worker")
         self.listeners: List[Callable[[DownloadJob], None]] = []
 
+    @staticmethod
+    def _clamp_concurrency(value: Any) -> int:
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 2
+        return max(1, min(MAX_WORKER_THREADS, value))
+
     def set_concurrency(self, max_concurrency: int):
-        with self.lock:
-            self.max_concurrency = max_concurrency
+        with self._slot_cond:
+            self.max_concurrency = self._clamp_concurrency(max_concurrency)
+            self._slot_cond.notify_all()
 
     def set_cookies(self, cookies_browser: Optional[str] = None,
                     cookies_file: Optional[str] = None):
@@ -77,7 +99,7 @@ class QueueManager:
         with self.lock:
             # Check for existing active job for the exact same URL to prevent duplicates
             for existing_job in self.jobs.values():
-                if existing_job.url == url and existing_job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
+                if existing_job.url == url and existing_job.status in ACTIVE_STATUSES:
                     return existing_job
 
             job = DownloadJob(
@@ -204,10 +226,34 @@ class QueueManager:
             # A queued job may have been cancelled before a worker picked it up.
             if job.status == JobStatus.CANCELLED:
                 return
+            self._running_ids.add(job.job_id)
+            cancel_evt = self.cancel_events.get(job.job_id)
+
+        try:
+            # Wait for a free download slot (respects the live concurrency setting).
+            with self._slot_cond:
+                while self._active_count >= self.max_concurrency:
+                    if cancel_evt is not None and cancel_evt.is_set():
+                        return
+                    self._slot_cond.wait(timeout=0.5)
+                self._active_count += 1
+            try:
+                self._execute_job(job, cancel_evt)
+            finally:
+                with self._slot_cond:
+                    self._active_count -= 1
+                    self._slot_cond.notify_all()
+        finally:
+            with self.lock:
+                self._running_ids.discard(job.job_id)
+
+    def _execute_job(self, job: DownloadJob, cancel_evt: Optional[threading.Event]):
+        with self.lock:
+            if job.status == JobStatus.CANCELLED or (cancel_evt is not None and cancel_evt.is_set()):
+                return
             job.status = JobStatus.DOWNLOADING
 
         self._notify(job)
-        cancel_evt = self.cancel_events.get(job.job_id)
         stage_tracker = {"stage": "video"}
 
         def progress_hook(d):
@@ -301,7 +347,7 @@ class QueueManager:
             if job_id in self.cancel_events:
                 self.cancel_events[job_id].set()
             job = self.jobs.get(job_id)
-            if job and job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
+            if job and job.status in ACTIVE_STATUSES:
                 job.status = JobStatus.CANCELLED
                 self._notify(job)
                 return True
@@ -312,7 +358,7 @@ class QueueManager:
         cancelled_jobs = []
         with self.lock:
             for job_id, job in self.jobs.items():
-                if job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
+                if job.status in ACTIVE_STATUSES:
                     event = self.cancel_events.get(job_id)
                     if event:
                         event.set()
@@ -328,7 +374,13 @@ class QueueManager:
             job = self.jobs.get(job_id)
             if not job:
                 return False
+            # Never start a second worker on a job that is still running (for
+            # example right after "Stop", while yt-dlp is still shutting down).
+            if job.status in ACTIVE_STATUSES or job_id in self._running_ids:
+                return False
             job.status = JobStatus.QUEUED
+            job.result_file = None
+            job.finished_at = None
             job.progress = 0.0
             job.percent_str = "0%"
             job.error_info = None

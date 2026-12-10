@@ -100,15 +100,14 @@ OmniStream/
 
 ### Prerequisites
 
-- **Python**: 3.9 or higher
+- **Python**: 3.11 or higher (current yt-dlp no longer installs on 3.9 or 3.10)
 - **FFmpeg**: **Required.** YouTube and most platforms serve video and audio as two separate streams. FFmpeg is what merges them into one playable file. Without it a download lands as an unmerged video-only file plus an audio-only file.
   - `pip install imageio-ffmpeg` — bundles a static build that OmniStream auto-detects. Simplest option.
   - Or install system FFmpeg: **Windows** `winget install ffmpeg`, **macOS** `brew install ffmpeg`, **Linux** `sudo apt install ffmpeg`.
   - OmniStream checks for system FFmpeg first, then falls back to the bundled build. The resolved path is displayed in the app's System Status panel.
-- **JavaScript runtime**: **Recommended for YouTube.** YouTube protects some streams with a signature challenge.
-  - OmniStream auto-detects **Deno, Node, Bun, or quickjs** and registers it with yt-dlp.
-  - Install **Node.js** or **Deno**:
-    **Windows** `winget install OpenJS.NodeJS`, **macOS** `brew install node`, **Linux** `sudo apt install nodejs`.
+- **JavaScript runtime**: **Required for YouTube.** YouTube protects its streams with a signature challenge.
+  - `requirements.txt` installs **Deno** inside the venv (`yt-dlp[deno]`), so nothing else is needed.
+  - OmniStream also detects a system **Deno, Node, Bun, or quickjs**. yt-dlp ignores Node older than **v22**.
 
 ### 1. Clone & Install Dependencies
 
@@ -123,7 +122,11 @@ venv\Scripts\activate
 source venv/bin/activate
 
 pip install -r requirements.txt
+# Headless browser used to list Instagram profile Reels (one-time download):
+python -m playwright install chromium
 ```
+
+On Windows you can also just double-click `run_app.bat`. It uses the venv's own Python, so it keeps working if you move or rename the project folder, and it sets everything up on first run.
 
 ---
 

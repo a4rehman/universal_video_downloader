@@ -238,7 +238,8 @@ def _build_ydl_opts(
     if platform == "YouTube":
         js_runtime = resolve_js_runtime()
         if js_runtime:
-            ydl_opts['js_runtimes'] = js_runtime
+            # Copy: yt-dlp edits this dict in place, and the detected value is cached.
+            ydl_opts['js_runtimes'] = {k: dict(v or {}) for k, v in js_runtime.items()}
             ydl_opts['remote_components'] = {'ejs:github'}
 
         youtube_args = ydl_opts.setdefault('extractor_args', {}).setdefault('youtube', {})
@@ -521,6 +522,26 @@ def extract_youtube_shows(
     )
 
 
+# YouTube errors that no other player client can fix. Retrying them with the
+# remaining client chains only makes the user wait four times as long.
+_FATAL_YOUTUBE_MARKERS = (
+    "video unavailable",
+    "has been removed",
+    "removed by the uploader",
+    "private video",
+    "members-only",
+    "this account has been terminated",
+    "does not exist",
+    "is not a valid url",
+    "unsupported url",
+)
+
+
+def _is_fatal_youtube_error(err: Any) -> bool:
+    low = str(err or "").lower()
+    return any(marker in low for marker in _FATAL_YOUTUBE_MARKERS)
+
+
 class _QuietLogger:
     """Custom logger to prevent yt-dlp from dumping raw error traces to stderr."""
     def debug(self, msg: str) -> None:
@@ -585,7 +606,6 @@ def _extract_instagram_reels(
     # If reels_only is True but URL is not a reels listing, convert it
     if reels_only and "/reels/" not in url:
         # Convert profile URL to reels listing URL
-        import re
         match = re.search(r"instagram\.com/([^/?#]+)/?$", url)
         if match:
             username = match.group(1)
@@ -596,7 +616,6 @@ def _extract_instagram_reels(
     extraction_url = url
     if "/reels/" in url:
         # Extract username from /username/reels/ and convert to profile URL
-        import re
         match = re.search(r"instagram\.com/([^/?#]+)/reels/?", url)
         if match:
             username = match.group(1)
@@ -988,6 +1007,8 @@ def extract_media_info(
                 )
         except Exception as e:
             last_err = e
+            if platform == "YouTube" and _is_fatal_youtube_error(e):
+                break
 
     raise ExtractorError(_friendly_error(last_err, url), details=str(last_err))
 

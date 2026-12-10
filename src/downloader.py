@@ -145,7 +145,7 @@ def apply_common_opts(
     # Desktop UA: a mobile UA breaks YouTube channel/tab listings.
     ydl_opts.setdefault('http_headers', {})['User-Agent'] = DESKTOP_USER_AGENT
     ydl_opts['nocheckcertificate'] = True
-    # Disable Windows filename sanitization to prevent replacement of '|' with full‑width characters.
+    # Always produce Windows-safe file names, even when the server runs elsewhere.
     ydl_opts['windowsfilenames'] = True
     ydl_opts['trim_file_name'] = 180
 
@@ -158,7 +158,8 @@ def apply_common_opts(
         # every download fails with "This video is not available".
         js_runtime = resolve_js_runtime()
         if js_runtime:
-            ydl_opts['js_runtimes'] = js_runtime
+            # Copy: yt-dlp edits this dict in place, and the detected value is cached.
+            ydl_opts['js_runtimes'] = {k: dict(v or {}) for k, v in js_runtime.items()}
             ydl_opts['remote_components'] = {'ejs:github'}
 
     apply_cookie_opts(ydl_opts, cookies_browser, cookies_file)
@@ -469,8 +470,16 @@ def download_media(
             # Remove per-stream intermediates left behind by the aborted attempt.
             cleanup_stream_artifacts(output_dir, keep={filename_hint} if filename_hint else None)
 
-            if "ffmpeg" in last_error_msg.lower():
-                return False, FFMPEG_MISSING_MESSAGE
+            low_err = last_error_msg.lower()
+            if "cancelled by user" in low_err:
+                return False, "Download cancelled by user."
+            if "ffmpeg" in low_err or "ffprobe" in low_err:
+                # Only claim FFmpeg is missing when it really is. When it is
+                # installed, the real problem is a failed merge/convert, and
+                # hiding that behind "install FFmpeg" sends users in circles.
+                if not has_ffmpeg():
+                    return False, FFMPEG_MISSING_MESSAGE
+                return False, f"FFmpeg could not process this file: {last_error_msg}"
             if is_youtube and should_retry_client(last_error_msg) and chain is not client_chains[-1]:
                 continue
             return False, last_error_msg
@@ -513,16 +522,27 @@ def download_direct_image(
     cancel_event: Optional[Any] = None,
 ) -> Tuple[bool, str]:
     """Downloads a direct image file via HTTP GET."""
+    full_path = None
     try:
-        r = requests.get(url, stream=True, timeout=30)
+        r = requests.get(
+            url,
+            stream=True,
+            timeout=30,
+            # Many image CDNs reject the default python-requests user agent.
+            headers={'User-Agent': DESKTOP_USER_AGENT},
+        )
         if r.status_code != 200:
             return False, f"HTTP Error {r.status_code}"
-        
+
         ct = r.headers.get('content-type', '')
+        if ct and not ct.lower().startswith(('image/', 'application/octet-stream', 'binary/')):
+            return False, f"This link does not point to an image (server sent '{ct.split(';')[0]}')."
         ext = ct.split('/')[-1].split(';')[0] or 'jpg'
         if len(ext) > 5 or not ext.isalnum():
             ext = 'jpg'
 
+        if ext == 'jpeg':
+            ext = 'jpg'
         if options.custom_filename:
             filename = f"{sanitize_filename(options.custom_filename)}.{ext}"
         else:
@@ -559,4 +579,10 @@ def download_direct_image(
 
         return True, full_path
     except Exception as e:
+        # Do not leave a half-written image behind.
+        if full_path and os.path.exists(full_path):
+            try:
+                os.remove(full_path)
+            except Exception:
+                pass
         return False, str(e)
